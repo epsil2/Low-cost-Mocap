@@ -1,31 +1,59 @@
-from typing import List, Tuple
 import numpy as np
-from scipy import linalg, optimize, signal
+from scipy import linalg, optimize #, signal
 import cv2 as cv
 from scipy.spatial.transform import Rotation
 import copy
 import json
 import os
 import time
-import numpy as np
 import cv2 as cv
 from KalmanFilter import KalmanFilter
-from pseyepy import Camera
 from Singleton import Singleton
+import videoSubSystem 
+# from time import sleep
+# from line_profiler import profile
 
 
 @Singleton
 class Cameras:
+    # @profile
     def __init__(self):
         dirname = os.path.dirname(__file__)
         filename = os.path.join(dirname, "camera-params.json")
         f = open(filename)
         self.camera_params = json.load(f)
 
-        self.cameras = Camera(fps=90, resolution=Camera.RES_SMALL, gain=10, exposure=100)
-        self.num_cameras = len(self.cameras.exposure)
-        print(self.num_cameras)
+        self.cameras = []
+        # todo have default to specific resolution of cameras 
+        # self.cameras = Camera(fps=90, resolution=Camera.RES_SMALL, gain=10, exposure=100)
 
+        self.num_cameras = len(self.camera_params) # number of cameras based on camera-params.json
+        # print("num cameras",self.num_cameras )
+        camera_list = []
+        for camera_data in self.camera_params: #use opencv instead of pseyepy
+            camera_id = videoSubSystem.get_id_from_name(camera_data["name"])
+            
+            camera_list.append(camera_id)
+        # camera_list = list(set(camera_list)) #remove duplicates 
+        # for cameras in camera_list:
+
+            # Use the CAP_V4L2 backend for better performance on Linux if available
+            cap = cv.VideoCapture(camera_id, cv.CAP_V4L2)
+            # Try to set a higher buffer size (may help with USB cameras)
+            cap.set(cv.CAP_PROP_BUFFERSIZE, 1)
+            # TODO have to find way to get settings from v4l2-ctl -d /dev/video4 --list-formats-ext and get them saved here v4l2-ctl -d /dev/video4 --all
+            # cap.set(cv.CAP_PROP_FOURCC, cv.VideoWriter_fourcc("M", "J", "P", "G"))
+            cap.set(cv.CAP_PROP_FOURCC, cv.VideoWriter_fourcc("M", "J", "P", "G"))
+
+            print("res",camera_data["width"],camera_data["height"])
+            cap.set(cv.CAP_PROP_FRAME_WIDTH, float(camera_data["width"]))
+            cap.set(cv.CAP_PROP_FRAME_HEIGHT, float(camera_data["height"]))
+            cap.set(cv.CAP_PROP_FPS, 120)  # Set desired FPS
+
+            self.cameras.append(cap)
+
+        # self.num_cameras = len(self.cameras.exposure) ## 'cv2.VideoCapture' object has no attribute 'exposure'
+        # print(self.num_cameras)
         self.is_capturing_points = False
 
         self.is_triangulating_points = False
@@ -48,6 +76,18 @@ class Cameras:
 
         global cameras_init
         cameras_init = True
+    # function to add to JSON
+    def write_json(new_data, filename='data.json'):
+        # https://www.geeksforgeeks.org/python/append-to-json-file-using-python/
+        with open(filename,'r+') as file:
+            # First we load existing data into a dict.
+            file_data = json.load(file)
+            # Join new_data with file_data inside emp_details
+            file_data["emp_details"].append(new_data)
+            # Sets file's current position at offset.
+            file.seek(0)
+            # convert back to json.
+            json.dump(file_data, file, indent = 4)
 
     def set_socketio(self, socketio):
         self.socketio = socketio
@@ -62,18 +102,41 @@ class Cameras:
         self.num_objects = num_objects
         self.drone_armed = [False for i in range(0, self.num_objects)]
     
-    def edit_settings(self, exposure, gain):
-        self.cameras.exposure = [exposure] * self.num_cameras
-        self.cameras.gain = [gain] * self.num_cameras
-
+    def edit_settings(self, exposure, gain): #updated to work with opencv
+        for i in range (0,self.num_cameras):
+            # TODO have to find way to get settings from v4l2-ctl -d /dev/video4 --list-formats-ext and get them saved here v4l2-ctl -d /dev/video4 --all (via json folder maybe)
+            self.cameras[i].set(cv.CAP_PROP_AUTO_EXPOSURE, 1)
+            print("Auto-exposure disabled:", self.cameras[i].get(cv.CAP_PROP_AUTO_EXPOSURE))
+            print(exposure)
+            success = self.cameras[i].set(cv.CAP_PROP_EXPOSURE, exposure)
+            
+            print("Exposure set:", success, "Current exposure:", self.cameras[i].get(cv.CAP_PROP_EXPOSURE))
+            self.cameras[i].set(cv.CAP_PROP_GAIN, gain) #gain = [gain] * self.num_cameras
+    
+    # @profile
     def _camera_read(self):
-        frames, _ = self.cameras.read()
-
+        frames = []
+        # todo find better place for this check 
+        if (self.num_cameras != len(self.cameras)):
+            raise RuntimeError(f"Number of cameras ({len(self.cameras)}) does not match expected ({self.num_cameras}). Exiting.")
+            # Optionally, you can also quit the program:
+            # import sys
+            # sys.exit(1)
+        #TODO add checks for usb bandwidth (can get saturated with to many cameras )
         for i in range(0, self.num_cameras):
+            ret, frame  = self.cameras[i].read()
+            if (not ret):
+                continue
+            frames.append(frame)
+            # print( self.camera_params[i])
+        # for i in range(0, self.num_cameras):
+            # frames, _ = self.cameras[i].read()
+            # TODO seams to be errors here when cameras disconnect 
             frames[i] = np.rot90(frames[i], k=self.camera_params[i]["rotation"])
+            # TODO should we be squaring images? might be causing issues 
             frames[i] = make_square(frames[i])
             frames[i] = cv.undistort(frames[i], self.get_camera_params(i)["intrinsic_matrix"], self.get_camera_params(i)["distortion_coef"])
-            frames[i] = cv.GaussianBlur(frames[i],(9,9),0)
+            frames[i] = cv.GaussianBlur(frames[i], (21, 21), 0)
             kernel = np.array([[-2,-1,-1,-1,-2],
                                [-1,1,3,1,-1],
                                [-1,3,4,3,-1],
@@ -93,15 +156,20 @@ class Cameras:
                     self.socketio.emit("image-points", [x[0] for x in image_points])
                 elif self.is_triangulating_points:
                     errors, object_points, frames = find_point_correspondance_and_object_points(image_points, self.camera_poses, frames)
+                    for obj in object_points.tolist():
+                        print(f"orig x: {obj[0]*10:8.4f}, y: {obj[1]*10:8.4f}, z: {obj[2]*10:8.4f}")
 
                     # convert to world coordinates
+                    # self.write_json({"object_points":object_points,"self.to_world_coords_matrix":self.to_world_coords_matrix},"object_points_pre.json")
                     for i, object_point in enumerate(object_points):
+                        #save pre transform objects to json file 
                         new_object_point = np.array([[-1,0,0],[0,-1,0],[0,0,1]]) @ object_point
                         new_object_point = np.concatenate((new_object_point, [1]))
                         new_object_point = np.array(self.to_world_coords_matrix) @ new_object_point
                         new_object_point = new_object_point[:3] / new_object_point[3]
                         new_object_point[1], new_object_point[2] = new_object_point[2], new_object_point[1]
                         object_points[i] = new_object_point
+                    # self.write_json({"object_points":object_points,"self.to_world_coords_matrix":self.to_world_coords_matrix},"object_points_post.json")
 
                     objects = []
                     filtered_objects = []
@@ -125,7 +193,13 @@ class Cameras:
                         for filtered_object in filtered_objects:
                             filtered_object["vel"] = filtered_object["vel"].tolist()
                             filtered_object["pos"] = filtered_object["pos"].tolist()
-                    
+                    for obj in object_points.tolist():
+                        
+                        if self.to_world_coords_matrix is not None:
+                            obj_hom = np.concatenate([obj, [1]])
+                            obj_world = np.dot(self.to_world_coords_matrix, obj_hom)
+                            obj_world = obj_world[:3] / obj_world[3]
+                            print(f"norm x: {obj[0]*10:8.4f}, y: {obj[1]*10:8.4f}, z: {obj[2]*10:8.4f} world x: {obj_world[0]*10:8.4f}, y: {obj_world[1]*10:8.4f}, z: {obj_world[2]*10:8.4f}")
                     self.socketio.emit("object-points", {
                         "object_points": object_points.tolist(), 
                         "errors": errors.tolist(), 
@@ -134,13 +208,13 @@ class Cameras:
                     })
         
         return frames
-
+    # @profile
     def get_frames(self):
         frames = self._camera_read()
         #frames = [add_white_border(frame, 5) for frame in frames]
 
         return np.hstack(frames)
-
+    # @profile
     def _find_dot(self, img):
         # img = cv.GaussianBlur(img,(5,5),0)
         grey = cv.cvtColor(img, cv.COLOR_RGB2GRAY)
@@ -162,37 +236,37 @@ class Cameras:
             image_points = [[None, None]]
 
         return img, image_points
-
+    # @profile
     def start_capturing_points(self):
         self.is_capturing_points = True
-
+    # @profile
     def stop_capturing_points(self):
         self.is_capturing_points = False
-
+    # @profile
     def start_trangulating_points(self, camera_poses):
         self.is_capturing_points = True
         self.is_triangulating_points = True
         self.camera_poses = camera_poses
         self.kalman_filter = KalmanFilter(self.num_objects)
-
+    # @profile
     def stop_trangulating_points(self):
         self.is_capturing_points = False
         self.is_triangulating_points = False
         self.camera_poses = None
-
+    # @profile
     def start_locating_objects(self):
         self.is_locating_objects = True
-
+    # @profile
     def stop_locating_objects(self):
         self.is_locating_objects = False
-    
+    # @profile
     def get_camera_params(self, camera_num):
         return {
             "intrinsic_matrix": np.array(self.camera_params[camera_num]["intrinsic_matrix"]),
             "distortion_coef": np.array(self.camera_params[camera_num]["distortion_coef"]),
             "rotation": self.camera_params[camera_num]["rotation"]
         }
-    
+    # @profile   
     def set_camera_params(self, camera_num, intrinsic_matrix=None, distortion_coef=None):
         if intrinsic_matrix is not None:
             self.camera_params[camera_num]["intrinsic_matrix"] = intrinsic_matrix
@@ -200,7 +274,7 @@ class Cameras:
         if distortion_coef is not None:
             self.camera_params[camera_num]["distortion_coef"] = distortion_coef
 
-
+# @profile
 def calculate_reprojection_errors(image_points, object_points, camera_poses):
     errors = np.array([])
     for image_points_i, object_point in zip(image_points, object_points):
@@ -211,7 +285,7 @@ def calculate_reprojection_errors(image_points, object_points, camera_poses):
 
     return errors
 
-
+# @profile
 def calculate_reprojection_error(image_points, object_point, camera_poses):
     cameras = Cameras.instance()
 
@@ -274,7 +348,7 @@ LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
 ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 POSSIBILITY OF SUCH DAMAGE.
 """
-
+# @profile
 def essential_from_fundamental(F: np.ndarray, K1: np.ndarray, K2: np.ndarray) -> np.ndarray:
     """
     Calculate the essential matrix from the fundamental matrix (F) and camera matrices (K1, K2).
@@ -288,7 +362,7 @@ def essential_from_fundamental(F: np.ndarray, K1: np.ndarray, K2: np.ndarray) ->
 
     E = np.dot(np.dot(K2.T, F), K1)
     return E
-
+# @profile
 def fundamental_from_projections(P1: np.ndarray, P2: np.ndarray) -> np.ndarray:
     """
     Calculate the fundamental matrix from the projection matrices (P1, P2).
@@ -319,26 +393,26 @@ def fundamental_from_projections(P1: np.ndarray, P2: np.ndarray) -> np.ndarray:
             F[i, j] = np.linalg.det(XY)
 
     return F
-
-def motion_from_essential(E: np.ndarray) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+# @profile
+def motion_from_essential(E: np.ndarray) -> tuple[list[np.ndarray], list[np.ndarray]]:
     """
     Calculate the possible rotations and translations from the essential matrix (E).
 
     Adapted and modified from OpenCV's motionFromEssential function in the opencv_sfm module
     """
     assert E.shape == (3, 3), "Essential matrix must be 3x3."
-
-    _, R1, R2, t = cv.decomposeEssentialMat(E)
+    print(cv.decomposeEssentialMat(E))
+    R1, R2, t = cv.decomposeEssentialMat(E)
 
     rotations_matrices = [R1, R1, R2, R2]
     translations = [t, -t, t, -t]
 
     return rotations_matrices, translations
 
-
+# @profile
 def bundle_adjustment(image_points, camera_poses, socketio):
     cameras = Cameras.instance()
-
+    # @profile
     def params_to_camera_poses(params):
         focal_distances = []
         num_cameras = int((params.size-1)/7)+1
@@ -355,7 +429,7 @@ def bundle_adjustment(image_points, camera_poses, socketio):
             })
 
         return camera_poses, focal_distances
-
+    # @profile
     def residual_function(params):
         camera_poses, focal_distances = params_to_camera_poses(params)
         for i in range(0, len(camera_poses)):
@@ -384,7 +458,7 @@ def bundle_adjustment(image_points, camera_poses, socketio):
     )
     return params_to_camera_poses(res.x)[0]
     
-
+# @profile
 def triangulate_point(image_points, camera_poses):
     image_points = np.array(image_points)
     cameras = Cameras.instance()
@@ -403,6 +477,7 @@ def triangulate_point(image_points, camera_poses):
         Ps.append(P)
 
     # https://temugeb.github.io/computer_vision/2021/02/06/direct-linear-transorms.html
+    # @profile
     def DLT(Ps, image_points):
         A = []
 
@@ -420,8 +495,7 @@ def triangulate_point(image_points, camera_poses):
     object_point = DLT(Ps, image_points)
 
     return object_point
-
-
+# @profile
 def triangulate_points(image_points, camera_poses):
     object_points = []
     for image_points_i in image_points:
@@ -430,7 +504,7 @@ def triangulate_points(image_points, camera_poses):
     
     return np.array(object_points)
 
-
+# @profile
 def find_point_correspondance_and_object_points(image_points, camera_poses, frames):
     cameras = Cameras.instance()
 
@@ -515,7 +589,7 @@ def find_point_correspondance_and_object_points(image_points, camera_poses, fram
 
     return np.array(errors), np.array(object_points), frames
 
-
+# @profile
 def locate_objects(object_points, errors):
     dist1 = 0.095
     dist2 = 0.15
@@ -574,7 +648,7 @@ def locate_objects(object_points, errors):
     
     return objects
 
-
+# @profile
 def numpy_fillna(data):
     data = np.array(data, dtype=object)
     # Get lengths of each row of data
@@ -588,7 +662,7 @@ def numpy_fillna(data):
     out[mask] = np.concatenate(data)
     return out
         
-
+# @profile
 def drawlines(img1,lines):
     r,c,_ = img1.shape
     for r in lines:
@@ -598,7 +672,7 @@ def drawlines(img1,lines):
         img1 = cv.line(img1, (x0,y0), (x1,y1), color,1)
     return img1
 
-
+# @profile
 def make_square(img):
     x, y, _ = img.shape
     size = max(x, y)
@@ -617,17 +691,18 @@ def make_square(img):
 
     return new_img
 
-
+# @profile
 def camera_pose_to_serializable(camera_poses):
     for i in range(0, len(camera_poses)):
         camera_poses[i] = {k: v.tolist() for (k, v) in camera_poses[i].items()}
 
     return camera_poses
-
+# @profile
 def cartesian_product(x, y):
     return np.array([[x0, y0] for x0 in x for y0 in y])
-
+# @profile
 def add_white_border(image, border_size):
     height, width = image.shape[:2]
     bordered_image = cv.copyMakeBorder(image, border_size, border_size, border_size, border_size, cv.BORDER_CONSTANT, value=[255, 255, 255])
     return bordered_image
+
